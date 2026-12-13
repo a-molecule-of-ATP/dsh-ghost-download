@@ -1265,8 +1265,30 @@ function protocolOf(url) {
   // its tab, so a disabled plugin must keep answering this route instead of
   // leaving the pane on a permanent 404. Safe to serve either way — it exposes
   // only names, statuses and progress, never URLs, paths or headers.
-  const webServer = ctx.get('webServer');
-  if (webServer) {
+  /**
+   * Run `callback` with the `webServer` service, waiting for it if this plugin
+   * applied before the host registered it.
+   *
+   * Activation order is not guaranteed: the plugin used to read the service once
+   * and skip registration when it was absent, which left the browser half polling
+   * a route that never existed (a permanent 404 in the sidebar). `ctx.inject`
+   * runs the callback when the dependency appears, and never runs it when the
+   * host has no web server at all.
+   */
+  const withWebServer = (callback) => {
+    const available = ctx.get('webServer');
+    if (available) {
+      callback(available);
+      return;
+    }
+    if (typeof ctx.inject !== 'function') return;
+    ctx.inject(['webServer'], (injected) => {
+      const late = injected.get('webServer');
+      if (late) callback(late);
+    });
+  };
+
+  withWebServer((webServer) => {
     let snapshot = { at: 0, payload: { ok: false, tasks: [] } };
     /** One ghd spawn shared by every poller inside the TTL window. */
     let inFlight;
@@ -1405,7 +1427,7 @@ function protocolOf(url) {
         });
       },
     }), 'ghost-download:submissions-route');
-  }
+  });
 
   // `enabled: false` keeps the row's settings but publishes no tools.
   if (settings().enabled === false) return;
