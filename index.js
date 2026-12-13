@@ -661,22 +661,67 @@ function admitRequest(ctx, request) {
     return 503;
   }
   if (connection === undefined || connection === null) return 503;
+  // The connection service reads a flat facts object (`headers`, `url` as a string,
+  // `signal`, `socket`), which is what the host's own bridge builds. A Fetch
+  // Request has those on its prototype, so spreading it yields nothing and the
+  // service either throws or sees no headers at all — build the same shape here.
+  const facts = request !== null && typeof request === 'object'
+    ? {
+      ...request,
+      headers: request.headers,
+      url: typeof request.url === 'string' ? request.url : String(request.url ?? ''),
+      signal: request.signal,
+    }
+    : request;
   try {
     if (typeof connection.admit === 'function') {
-      const admission = connection.admit(request);
+      const admission = connection.admit(facts);
       if (admission !== null && typeof admission === 'object') {
-        if ('rejection' in admission) return admission.rejection;
+        // 503 here is the host's own verdict ("a credential provider threw"), and it
+        // is indistinguishable from our fallbacks unless the reason travels with it.
+        if ('rejection' in admission) {
+          return { status: admission.rejection, reason: 'rejected by the host admission check' };
+        }
         if ('peer' in admission) return undefined;
       }
-      return 503;
+      return { status: 503, reason: 'the host admission check returned an unknown shape' };
     }
     if (typeof connection.requestRejection === 'function') {
-      return connection.requestRejection(request) ?? undefined;
+      const rejection = connection.requestRejection(facts);
+      return rejection === undefined || rejection === null ? undefined : { status: rejection, reason: 'rejected by requestRejection()' };
     }
-  } catch {
-    return 503;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return { status: 503, reason: `the host admission check threw: ${message}` };
   }
-  return 503;
+  return { status: 503, reason: 'no admission API on the connection service' };
+}
+
+/**
+ * Whether a 503 may fall back to the carrier's own source fence.
+ *
+ * The host reaches 503 when a credential provider THROWS during verification, which
+ * on DSH 0.3.x can happen to a perfectly signed-in browser session. The Host/Origin
+ * fence that the host applies to anonymous routes still refuses cross-site callers
+ * (`Sec-Fetch-Site: cross-site`, or an `Origin` that is not the request's own
+ * authority), so falling back to it keeps the routes closed to other pages instead of
+ * leaving the pane on a permanent error. A 401/403 is a real refusal and never falls
+ * back.
+ *
+ * @param ctx - plugin context.
+ * @param request - the incoming request.
+ * @param rejection - the status+reason from {@link admitRequest}.
+ * @returns true when the fence trusts the request.
+ */
+function fenceAllowsFallback(ctx, request, rejection) {
+  if (rejection?.status !== 503) return false;
+  try {
+    const connection = ctx.get('connection');
+    return typeof connection?.isTrustedRequest === 'function'
+      && connection.isTrustedRequest(request) === true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -687,11 +732,12 @@ function admitRequest(ctx, request) {
  * @param status - rejection status from {@link admitRequest}.
  * @returns a JSON response carrying the status.
  */
-function rejectionResponse(status) {
+function rejectionResponse(rejection) {
+  const status = rejection.status;
   const reason = status === 401 ? 'authentication required'
     : status === 403 ? 'request rejected by the host admission check'
       : 'admission unavailable';
-  return new Response(JSON.stringify({ error: reason }), {
+  return new Response(JSON.stringify({ error: reason, detail: rejection.reason ?? null }), {
     status,
     headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
   });
@@ -1380,11 +1426,16 @@ function protocolOf(url) {
     ctx.effect(() => webServer.register({
       kind: 'exact',
       path: '/plugin/ghost-download/tasks',
+      // The host's `required` policy answers 503 when a credential provider throws,
+      // and a signed-in browser can hit exactly that. The route is read-only (task
+      // names, states, progress), so it leans on the host's source fence plus the
+      // handler's own credential check, which degrades to that fence only on 503.
+      auth: 'anonymous',
       resource: async (request) => {
-        // This route runs before the host's own admission check, so it asks for the
-        // same decision instead of trusting whoever reached it.
         const rejection = admitRequest(ctx, request);
-        if (rejection !== undefined) return rejectionResponse(rejection);
+        if (rejection !== undefined && !fenceAllowsFallback(ctx, request, rejection)) {
+          return rejectionResponse(rejection);
+        }
         if (Date.now() - snapshot.at > SNAPSHOT_TTL_MS) await readQueue();
         return new Response(JSON.stringify(snapshot.payload), {
           status: 200,
@@ -1398,11 +1449,14 @@ function protocolOf(url) {
     ctx.effect(() => webServer.register({
       kind: 'exact',
       path: '/plugin/ghost-download/submissions',
+      auth: 'anonymous',
       resource: async (request) => {
         // Same admission fence as the snapshot route above; this one returns which
         // downloads a session submitted, which is not something a stray page should see.
         const rejection = admitRequest(ctx, request);
-        if (rejection !== undefined) return rejectionResponse(rejection);
+        if (rejection !== undefined && !fenceAllowsFallback(ctx, request, rejection)) {
+          return rejectionResponse(rejection);
+        }
         const url = new URL(request?.url ?? 'http://localhost/');
         const callId = url.searchParams.get('call') ?? '';
         const sessionId = url.searchParams.get('session') ?? '';

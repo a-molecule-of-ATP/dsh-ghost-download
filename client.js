@@ -120,7 +120,13 @@ window.__ModuleLoader__.load({
           flying = true;
           try {
             const response = await fetch('/plugin/ghost-download/tasks', { credentials: 'same-origin' });
-            if (!response.ok) throw new Error('HTTP ' + response.status);
+            if (!response.ok) {
+              // The pane names the failure, so a rejected request has to say WHY it
+              // was rejected; a bare status leaves the user (and us) guessing.
+              let detail = '';
+              try { detail = (await response.text()).slice(0, 180); } catch {}
+              throw new Error('HTTP ' + response.status + (detail === '' ? '' : ': ' + detail));
+            }
             const data = await response.json();
             if (!alive) return;
             if (data !== null && typeof data === 'object' && data.ok === false) {
