@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-ghost-download",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "private": true,
   "type": "module",
   "description": "DeepSeek Harness plugin that drives Ghost Downloader via its official ghd CLI: add, probe, list, inspect, pause, resume, remove, and wait for downloads.",
@@ -39,7 +39,7 @@
     "icon.svg"
   ],
   "engines": {
-    "dsh": ">=0.2.2-0 <0.3.0-0 || ^0.3.0-rc.1"
+    "dsh": ">=0.2.2-0 <0.3.0-0 || ^0.3.0-rc.1 || ^0.4.0-rc.1"
   },
   "dsh": {
     "bundle": {
